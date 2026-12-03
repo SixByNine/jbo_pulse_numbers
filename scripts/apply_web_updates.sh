@@ -176,6 +176,7 @@ PY
     new_best="$pulsar_dir/.best.tim.new"
     cp "$tmp_tim" "$new_best"
     mv -f "$new_best" "$best_tim"
+    chmod 644 "$best_tim" # ensure that all users can read best.tim
 
     marker_file="$marker_dir/merged_${run_id}_$(date -u +'%Y%m%dT%H%M%SZ').txt"
     {

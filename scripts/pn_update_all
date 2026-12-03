@@ -3,15 +3,93 @@
 scandir="/scratch/mkeith/jbo_dataset/4_ready_for_timing/"
 
 # Find all symbolic links that have a name matching J* or B*
-psrlist=$(find $scandir -mindepth 1 -maxdepth 1 -type l -name "J*" -o -name "B*")
+candidate_dirs=$(find "$scandir" -mindepth 1 -maxdepth 1 \( -type l -name "J*" -o -type l -name "B*" \) -print) || {
+    echo "error: unable to scan $scandir" >&2
+    exit 1
+}
 # Order by modification time of best.tim in that directory, oldest first
-psrlist=$(for dir in $psrlist; do echo "$(stat -c '%Y' $dir/best.tim) $dir"; done | sort -n | cut -d' ' -f2-)
+set -o pipefail
+psrlist=$(
+    while IFS= read -r dir; do
+        [[ -n "$dir" ]] || continue
+        if ! mtime=$(stat -c '%Y' "$dir/best.tim"); then
+            echo "error: unable to read $dir/best.tim" >&2
+            exit 1
+        fi
+        printf '%s\t%s\n' "$mtime" "$dir"
+    done <<< "$candidate_dirs" | sort -n -k1,1 | cut -f2-
+)
+psrlist_status=$?
+set +o pipefail
+if [[ $psrlist_status -ne 0 ]]; then
+    echo "error: unable to order pulsar directories" >&2
+    exit "$psrlist_status"
+fi
 
-for dir in $psrlist; do
-    echo "Updating $dir (last updated $(stat -c '%y' $dir/best.tim))"
-    psr=$(basename $dir)
+postponed_output=$(postponed_followup.py) || {
+    echo "error: unable to retrieve postponed follow-up list" >&2
+    exit 1
+}
+manual_output=$(manual_followup.py) || {
+    echo "error: unable to retrieve manual follow-up list" >&2
+    exit 1
+}
+postponed_list=$(printf '%s\n' "$postponed_output" | awk 'NF { print $1 }')
+manual_list=$(printf '%s\n' "$manual_output" | awk 'NF { print $1 }')
+
+list_contains() {
+    case $'\n'"$1"$'\n' in
+        *$'\n'"$2"$'\n'*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+while IFS= read -r dir; do
+    [[ -n "$dir" ]] || continue
+    psr=${dir##*/}
+    # Check if the pulsar is in the postponed or manual list
+    if list_contains "$postponed_list" "$psr" || list_contains "$manual_list" "$psr"; then
+        echo "Skipping $dir because it is in the postponed or manual list"
+        continue
+    fi
+
+    # Check if there are new data.
+    # grab the filename and strip the extension to get the obsid
+    withpn_tim="$dir/updates/withpn.tim"
+    last_processed=""
+    if [[ -f "$withpn_tim" ]]; then
+        last_processed=$(tail -n 1 "$withpn_tim" | awk '{print $1}')
+        last_processed=${last_processed##*/}
+        last_processed=${last_processed%.*}
+    fi
+
+    last_obs_file=""
+    for obs_file in "$dir"/data_dir/roach/2*.ft; do
+        [[ -f "$obs_file" ]] || continue
+        last_obs_file="$obs_file"
+    done
+    if [[ -z "$last_obs_file" ]]; then
+        echo "No ROACH observations for $dir; skipping"
+        continue
+    fi
+    last_obs=${last_obs_file##*/}
+    last_obs=${last_obs%.*}
+
+    # If the last processed obsid is the same as the last obsid, then there are no new data to process
+    if [[ "$last_processed" == "$last_obs" ]]; then
+        echo "No new data for $dir (last processed $last_processed, last obs $last_obs)"
+        # if the timestamp of the $dir/updates/withpn.tim is older than 4 weeks, then we should reprocess it anyway
+        if [[ -n $(find "$withpn_tim" -mtime +27 -print -quit) ]]; then
+            echo "Reprocessing $dir because withpn.tim is older than 4 weeks"
+        else
+            continue
+        fi
+    fi
+
+
+    echo "Updating $dir (last updated $(stat -c '%y' "$dir/best.tim")) with new data (last obs $last_obs, last processed $last_processed)"
 
     # Run the pn_update script... but terminate if it takes longer than 3 hours to run
-    timeout 10800 pn_update.sh $psr 2>&1 |tee $dir/pn_update.log 
-done
+    timeout 10800 pn_update.sh "$psr" 2>&1 | tee "$dir/pn_update.log"
+done <<< "$psrlist"
 
