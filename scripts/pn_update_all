@@ -1,11 +1,32 @@
 #!/bin/bash
 
+# Usage: pn_update_all [--once] [--sleep SECONDS]
+# Loops indefinitely (default) reporting status to psrmon via psrmon_report.py
+# (needs PSRMON_API_KEY; see that script for options). --once does a single pass.
+
 scandir="/scratch/mkeith/jbo_dataset/4_ready_for_timing/"
+loop_flag=1
+sleep_seconds=3600
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --once) loop_flag=0; shift ;;
+        --sleep) sleep_seconds="$2"; shift 2 ;;
+        *) echo "Usage: $0 [--once] [--sleep SECONDS]" >&2; exit 2 ;;
+    esac
+done
+
+report() {
+    psrmon_report.py "$@" || true
+}
+
+# Sets processed_count to the number of pulsars updated in this pass.
+run_pass() {
+processed_count=0
 
 # Find all symbolic links that have a name matching J* or B*
 candidate_dirs=$(find "$scandir" -mindepth 1 -maxdepth 1 \( -type l -name "J*" -o -type l -name "B*" \) -print) || {
     echo "error: unable to scan $scandir" >&2
-    exit 1
+    return 1
 }
 # Order by modification time of best.tim in that directory, oldest first
 set -o pipefail
@@ -23,16 +44,16 @@ psrlist_status=$?
 set +o pipefail
 if [[ $psrlist_status -ne 0 ]]; then
     echo "error: unable to order pulsar directories" >&2
-    exit "$psrlist_status"
+    return "$psrlist_status"
 fi
 
 postponed_output=$(postponed_followup.py) || {
     echo "error: unable to retrieve postponed follow-up list" >&2
-    exit 1
+    return 1
 }
 manual_output=$(manual_followup.py) || {
     echo "error: unable to retrieve manual follow-up list" >&2
-    exit 1
+    return 1
 }
 postponed_list=$(printf '%s\n' "$postponed_output" | awk 'NF { print $1 }')
 manual_list=$(printf '%s\n' "$manual_output" | awk 'NF { print $1 }')
@@ -91,5 +112,22 @@ while IFS= read -r dir; do
 
     # Run the pn_update script... but terminate if it takes longer than 3 hours to run
     timeout 10800 pn_update.sh "$psr" 2>&1 | tee "$dir/pn_update.log"
+    rc=${PIPESTATUS[0]}
+    result=ok
+    if [[ $rc -eq 124 ]]; then result=timeout; elif [[ $rc -ne 0 ]]; then result=fail; fi
+    processed_count=$((processed_count + 1))
+    report --event pulsar --pulsar "$psr" --result "$result"
 done <<< "$psrlist"
+}
+
+while true; do
+    if run_pass; then
+        [[ $processed_count -eq 0 ]] && report --event idle
+    else
+        report --event error --message "pass failed: unable to build pulsar list"
+    fi
+    [[ $loop_flag -eq 1 ]] || break
+    # Always wait between passes so a persistently failing pulsar can't cause a hot loop
+    sleep "$sleep_seconds"
+done
 
