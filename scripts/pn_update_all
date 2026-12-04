@@ -6,7 +6,7 @@
 
 scandir="/scratch/mkeith/jbo_dataset/4_ready_for_timing/"
 loop_flag=1
-sleep_seconds=3600
+sleep_seconds=1800
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --once) loop_flag=0; shift ;;
@@ -82,6 +82,7 @@ while IFS= read -r dir; do
         last_processed=$(tail -n 1 "$withpn_tim" | awk '{print $1}')
         last_processed=${last_processed##*/}
         last_processed=${last_processed%.*}
+        last_processed=${last_processed#ROACH_}
     fi
 
     last_obs_file=""
@@ -118,7 +119,26 @@ while IFS= read -r dir; do
     processed_count=$((processed_count + 1))
     report --event pulsar --pulsar "$psr" --result "$result"
 done <<< "$psrlist"
+
+# apply web updates and generate a list of pulsars needing noise model updates
+apply_web_updates.sh
+noise_tmp=$(mktemp "${HOME}/noise.list.tmp.XXXXXX") || {
+    echo "error: unable to create temporary noise list" >&2
+    return 1
 }
+if noise_check > "$noise_tmp"; then
+    mv -f "$noise_tmp" "${HOME}/noise.list" || {
+        echo "error: unable to replace ${HOME}/noise.list" >&2
+        rm -f "$noise_tmp"
+        return 1
+    }
+else
+    echo "error: unable to generate noise list" >&2
+    rm -f "$noise_tmp"
+    return 1
+fi
+}
+
 
 while true; do
     if run_pass; then
