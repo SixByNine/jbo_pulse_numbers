@@ -6,7 +6,7 @@
 
 scandir="/scratch/mkeith/jbo_dataset/4_ready_for_timing/"
 loop_flag=1
-sleep_seconds=1800
+sleep_seconds=3600 # 1 hour
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --once) loop_flag=0; shift ;;
@@ -19,41 +19,65 @@ report() {
     psrmon_report.py "$@" || true
 }
 
+# Capture diagnostics separately so successful command output remains unchanged.
+run_command() {
+    local output_var=$1 error_file output status
+    shift
+    command_error=""
+    error_file=$(mktemp) || {
+        command_error="unable to create temporary diagnostic file"
+        echo "error: $command_error" >&2
+        return 1
+    }
+    if [[ -n "$output_var" ]]; then
+        output=$("$@" 2>"$error_file")
+        status=$?
+        printf -v "$output_var" '%s' "$output"
+    else
+        "$@" 2>"$error_file"
+        status=$?
+    fi
+    command_error=$(<"$error_file")
+    [[ -z "$command_error" ]] || printf '%s\n' "$command_error" >&2
+    rm -f "$error_file"
+    return "$status"
+}
+
+pass_failed() {
+    local status=$1 description=$2
+    pass_error="$description (exit $status)"
+    [[ -z "$command_error" ]] || pass_error="$pass_error: $command_error"
+    echo "error: $description" >&2
+    return "$status"
+}
+
+generate_noise_list() {
+    noise_check > "$noise_tmp"
+}
+
 # Sets processed_count to the number of pulsars updated in this pass.
 run_pass() {
 processed_count=0
+pass_error=""
 
 # Find all symbolic links that have a name matching J* or B*
-candidate_dirs=$(find "$scandir" -mindepth 1 -maxdepth 1 \( -type l -name "J*" -o -type l -name "B*" \) -print) || {
-    echo "error: unable to scan $scandir" >&2
-    return 1
+run_command candidate_dirs find "$scandir" -mindepth 1 -maxdepth 1 \( -type l -name "J*" -o -type l -name "B*" \) -print || {
+    pass_failed "$?" "unable to scan $scandir"
+    return $?
 }
-# Order by modification time of best.tim in that directory, oldest first
-set -o pipefail
-psrlist=$(
-    while IFS= read -r dir; do
-        [[ -n "$dir" ]] || continue
-        if ! mtime=$(stat -c '%Y' "$dir/best.tim"); then
-            echo "error: unable to read $dir/best.tim" >&2
-            exit 1
-        fi
-        printf '%s\t%s\n' "$mtime" "$dir"
-    done <<< "$candidate_dirs" | sort -n -k1,1 | cut -f2-
-)
-psrlist_status=$?
-set +o pipefail
-if [[ $psrlist_status -ne 0 ]]; then
-    echo "error: unable to order pulsar directories" >&2
-    return "$psrlist_status"
-fi
+# Order pulsar directories alphabetically.
+run_command psrlist env LC_ALL=C sort <<< "$candidate_dirs" || {
+    pass_failed "$?" "unable to order pulsar directories"
+    return $?
+}
 
-postponed_output=$(postponed_followup.py) || {
-    echo "error: unable to retrieve postponed follow-up list" >&2
-    return 1
+run_command postponed_output postponed_followup.py || {
+    pass_failed "$?" "unable to retrieve postponed follow-up list"
+    return $?
 }
-manual_output=$(manual_followup.py) || {
-    echo "error: unable to retrieve manual follow-up list" >&2
-    return 1
+run_command manual_output manual_followup.py || {
+    pass_failed "$?" "unable to retrieve manual follow-up list"
+    return $?
 }
 postponed_list=$(printf '%s\n' "$postponed_output" | awk 'NF { print $1 }')
 manual_list=$(printf '%s\n' "$manual_output" | awk 'NF { print $1 }')
@@ -122,29 +146,32 @@ done <<< "$psrlist"
 
 # apply web updates and generate a list of pulsars needing noise model updates
 apply_web_updates.sh
-noise_tmp=$(mktemp "${HOME}/noise.list.tmp.XXXXXX") || {
-    echo "error: unable to create temporary noise list" >&2
-    return 1
+run_command noise_tmp mktemp "${HOME}/noise.list.tmp.XXXXXX" || {
+    pass_failed "$?" "unable to create temporary noise list"
+    return $?
 }
-if noise_check > "$noise_tmp"; then
-    mv -f "$noise_tmp" "${HOME}/noise.list" || {
-        echo "error: unable to replace ${HOME}/noise.list" >&2
+if run_command "" generate_noise_list; then
+    run_command "" mv -f "$noise_tmp" "${HOME}/noise.list" || {
+        pass_failed "$?" "unable to replace ${HOME}/noise.list"
+        status=$?
         rm -f "$noise_tmp"
-        return 1
+        return "$status"
     }
 else
-    echo "error: unable to generate noise list" >&2
+    pass_failed "$?" "unable to generate noise list"
+    status=$?
     rm -f "$noise_tmp"
-    return 1
+    return "$status"
 fi
 }
 
+report --event start
 
 while true; do
     if run_pass; then
         [[ $processed_count -eq 0 ]] && report --event idle
     else
-        report --event error --message "pass failed: unable to build pulsar list"
+        report --event error --message "pass failed: $pass_error"
     fi
     [[ $loop_flag -eq 1 ]] || break
     # Always wait between passes so a persistently failing pulsar can't cause a hot loop

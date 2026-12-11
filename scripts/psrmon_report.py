@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Report pn_update_all status to psrmon. Never fails: always exits 0.
 
+The start event clears the previous loop error without clearing pulsar history.
+
 Environment:
   PSRMON_API_KEY            required (unset => do nothing)
   PSRMON_BASE_URL           default http://psrweb.ast.man.ac.uk/psrmon
@@ -76,7 +78,7 @@ def queue_metrics():
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--event", choices=["pulsar", "idle", "error"], required=True)
+    p.add_argument("--event", choices=["start", "pulsar", "idle", "error"], required=True)
     p.add_argument("--pulsar", default="")
     p.add_argument("--result", choices=["ok", "fail", "timeout"], default="ok")
     p.add_argument("--message", default="")
@@ -103,7 +105,7 @@ def main():
     state["last_event"] = args.event
     if args.event == "error":
         state["last_error"] = args.message
-    elif args.event == "idle":
+    elif args.event in ("start", "idle"):
         state["last_error"] = ""
     save_state(state_file, state)
 
