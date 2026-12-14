@@ -5,6 +5,9 @@
 
 usage() {
     echo "Usage: $0 [-3|--cubic] [-2|--no-cubic] [--no-pm] [-i|--interactive] [-n|--no-auto] [--no-upload] [-f|--force] [--clear-manual] [--clear-postponed] [--check-trusted] [[--skip-recent]] [pulsar_directory_or_name]"
+    echo "Optional hook: process_new_toas.sh INPUT_TIM OUTPUT_TIM"
+    echo "The executable hook runs from updates/ on all new TOAs, including 42-ft data."
+    echo "It must write OUTPUT_TIM and exit successfully, or processing stops."
 }
 pulsar_base_dir="${TIMING_PULSAR_BASE_DIR:-$(pwd)}"
 
@@ -524,7 +527,41 @@ if [[ -n "$newfiles_DFB" ]] || [[ -n "$newfiles_ROACH" ]]  || [[ -n "$newfiles_R
         fi
     fi
 
-    sort -nk3 raw_trusted.tim pat.tim $new_42ft > extended.tim
+    new_tim_files=(pat.tim)
+    if [[ -n "$new_42ft" ]]; then
+        new_tim_files+=("$new_42ft")
+    fi
+    if [[ -e ../process_toa_hook.sh || -L ../process_toa_hook.sh ]]; then
+        hook="../process_toa_hook.sh"
+        echo "Found special-case new TOA script: $hook"
+        if [[ ! -x "$hook" ]]; then
+            echo "Error: special-case new TOA script is not executable: $hook" >&2
+            report_processing_error "Special-case new TOA script is not executable: $hook"
+            exit 1
+        fi
+        if ! cat "${new_tim_files[@]}" > new_toas.tim; then
+            echo "Error: failed to collect new TOAs for $hook" >&2
+            report_processing_error "Failed to collect new TOAs for special-case script."
+            exit 1
+        fi
+        if ! rm -f processed_new_toas.tim; then
+            echo "Error: failed to remove old special-case output" >&2
+            report_processing_error "Failed to remove old special-case new TOA output."
+            exit 1
+        fi
+        if ! "$hook" new_toas.tim processed_new_toas.tim; then
+            echo "Error: special-case new TOA script failed: $hook" >&2
+            report_processing_error "Special-case new TOA script failed: $hook"
+            exit 1
+        fi
+        if [[ ! -f processed_new_toas.tim ]]; then
+            echo "Error: special-case new TOA script did not create processed_new_toas.tim" >&2
+            report_processing_error "Special-case new TOA script did not create its output."
+            exit 1
+        fi
+        new_tim_files=(processed_new_toas.tim)
+    fi
+    sort -nk3 raw_trusted.tim "${new_tim_files[@]}" > extended.tim
 
     grep -v -F -- "-distrust" raw_trusted.tim > trusted.tim
 
